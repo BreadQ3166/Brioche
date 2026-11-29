@@ -83,6 +83,87 @@ class PhaseAGpuAndIdlePacingTests(unittest.TestCase):
             else:
                 os.environ["QT_QPA_PLATFORM"] = old
 
+    def test_yuv_frame_odd_width_stride_packing_and_qimage_fallback(self):
+        from brioche.gpu_canvas import YuvFrame
+
+        rgb = av.VideoFrame(330, 180, "rgb24")
+        row = bytes([235, 120, 40]) * 330
+        pad = rgb.planes[0].line_size - len(row)
+        rgb.planes[0].update((row + b"\x00" * pad) * 180)
+        for fmt in ("yuv420p", "yuv444p"):
+            yuv = rgb.reformat(format=fmt)
+            yf = YuvFrame.from_av_frame(yuv, frame_id=7)
+            self.assertEqual(yf.y_stride, 330)
+            self.assertEqual(len(yf.y), 330 * 180)
+            img = yf.to_qimage()
+            self.assertEqual((img.width(), img.height()), (330, 180))
+            c = img.pixelColor(165, 90)
+            self.assertGreater(c.red(), 200)
+            self.assertGreater(c.green(), 95)
+            self.assertLess(c.blue(), 70)
+
+    def test_remote_canvas_falls_back_to_qimage_when_gpu_surface_fails(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QObject, Signal
+        from PySide6.QtWidgets import QApplication
+        from brioche.gpu_canvas import YuvFrame
+        from brioche.remote_session import RemoteCanvas
+
+        app = QApplication.instance() or QApplication([])
+        _ = app
+
+        class FakeGpuSurface(QObject):
+            render_failed = Signal()
+
+            def __init__(self):
+                super().__init__()
+                self.gl_failed = False
+                self._visible = False
+
+            def setGeometry(self, r):
+                pass
+
+            def set_target_rect(self, r):
+                pass
+
+            def isVisible(self):
+                return self._visible
+
+            def show(self):
+                self._visible = True
+
+            def hide(self):
+                self._visible = False
+
+            def lower(self):
+                pass
+
+            def set_frame(self, f):
+                self.gl_failed = True
+                self.render_failed.emit()
+
+            def clear_frame(self):
+                pass
+
+            def deleteLater(self):
+                pass
+
+        canvas = RemoteCanvas(SimpleNamespace(input=lambda *a, **kw: None))
+        fake_surf = FakeGpuSurface()
+        canvas.gpu_surface = fake_surf
+        fake_surf.render_failed.connect(canvas._on_gpu_failed)
+        fell_back = []
+        canvas.gpu_fallback.connect(lambda: fell_back.append(True))
+
+        yuv = av.VideoFrame(160, 90, "yuv420p")
+        yf = YuvFrame.from_av_frame(yuv, frame_id=1)
+        canvas.set_frame(yf)
+        self.assertEqual(fell_back, [True])
+        self.assertIsNone(canvas.gpu_surface)
+        self.assertIsNotNone(canvas.image)
+        self.assertTrue(canvas.has_frame)
+        self.assertEqual((canvas.image.width(), canvas.image.height()), (160, 90))
+
 
 class PhaseCV2AndWanUdpTests(unittest.TestCase):
     def test_embedded_network_publish_includes_core_udp_port_and_open_udp_tunnel(self):

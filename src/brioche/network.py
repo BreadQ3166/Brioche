@@ -3,11 +3,41 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
+EASYTIER_MESH = (
+    ipaddress.ip_network("10.144.0.0/16"),
+    ipaddress.ip_network("10.145.0.0/16"),
+)
+VIRTUAL_IFACE_PREFIX_RE = re.compile(
+    r"^(?:tailscale|docker\d*|br-|veth|virbr|utun\d*|tun\d+|wg\d+|vbox|vmnet)",
+    re.IGNORECASE,
+)
+VIRTUAL_IFACE_SUBSTRINGS = (
+    "tailscale",
+    "easytier",
+    "wintun",
+    "vmware",
+    "virtualbox",
+    "vethernet",
+    "hyper-v",
+    "wsl",
+    "zerotier",
+    "wireguard",
+    "openvpn",
+    "tap-windows",
+    "clash",
+    "mihomo",
+    "sing-box",
+    "loopback",
+    "teredo",
+    "isatap",
+    "bluetooth",
+)
 
 
 def is_tailnet_address(address):
@@ -18,12 +48,29 @@ def is_tailnet_address(address):
         return False
 
 
+def is_virtual_interface_name(name, human_name=""):
+    for raw in (name, human_name):
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        lower = text.lower()
+        if VIRTUAL_IFACE_PREFIX_RE.search(lower):
+            return True
+        if any(tok in lower for tok in VIRTUAL_IFACE_SUBSTRINGS):
+            return True
+    return False
+
+
 def address_mode(address):
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:
         return "lan"
-    return "loopback" if ip.is_loopback else "tailscale" if is_tailnet_address(address) else "lan"
+    if ip.is_loopback:
+        return "loopback"
+    if is_tailnet_address(address) or (ip.version == 4 and any(ip in net for net in EASYTIER_MESH)):
+        return "tailscale"
+    return "lan"
 
 
 def lan_addresses():
@@ -33,14 +80,16 @@ def lan_addresses():
         flags = interface.flags()
         if (not flags & QNetworkInterface.InterfaceFlag.IsUp
                 or flags & QNetworkInterface.InterfaceFlag.IsLoopBack
-                or interface.name().lower().startswith(("tailscale", "docker", "br-", "veth", "virbr", "tun", "utun", "wg", "vbox", "vmnet"))):
+                or is_virtual_interface_name(interface.name(), interface.humanReadableName())):
             continue
         for entry in interface.addressEntries():
             if entry.ip().protocol() != QAbstractSocket.NetworkLayerProtocol.IPv4Protocol:
                 continue
             ip = entry.ip().toString()
             parsed = ipaddress.ip_address(ip)
-            if parsed.is_loopback or parsed.is_link_local or is_tailnet_address(ip):
+            if (parsed.is_loopback or parsed.is_link_local
+                    or is_tailnet_address(ip)
+                    or any(parsed in net for net in EASYTIER_MESH)):
                 continue
             addresses.append({"ip": ip, "name": interface.humanReadableName()})
     return sorted(addresses, key=lambda a: (not ipaddress.ip_address(a["ip"]).is_private, a["name"], a["ip"]))

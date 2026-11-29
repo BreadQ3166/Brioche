@@ -173,6 +173,7 @@ BUTTONS = {
 
 class RemoteCanvas(QWidget):
     top_edge_hovered = Signal()
+    gpu_fallback = Signal()
 
     def __init__(self, viewer):
         super().__init__()
@@ -197,24 +198,43 @@ class RemoteCanvas(QWidget):
         if gpu_opengl_allowed():
             try:
                 self.gpu_surface = GpuYuvSurface(self)
+                self.gpu_surface.render_failed.connect(self._on_gpu_failed)
                 self.gpu_surface.hide()
             except Exception:
                 self.gpu_surface = None
+
+    def _on_gpu_failed(self):
+        surf, self.gpu_surface = self.gpu_surface, None
+        if surf is not None:
+            try:
+                surf.clear_frame()
+                surf.hide()
+                surf.deleteLater()
+            except Exception:
+                pass
+        if self._yuv_frame is not None:
+            try:
+                self.image = self._yuv_frame.to_qimage()
+            except Exception:
+                self.image = None
+            self._yuv_frame = None
+        self.gpu_fallback.emit()
+        self.update()
 
     @property
     def has_frame(self):
         return self._yuv_frame is not None or self.image is not None
 
     def supports_gpu_yuv(self):
-        return self.gpu_surface is not None
+        return self.gpu_surface is not None and not self.gpu_surface.gl_failed
 
     def set_frame(self, frame):
         from .gpu_canvas import YuvFrame
 
         if isinstance(frame, YuvFrame):
-            self._yuv_frame = frame
-            self.image = None
-            if self.gpu_surface is not None:
+            if self.gpu_surface is not None and not self.gpu_surface.gl_failed:
+                self._yuv_frame = frame
+                self.image = None
                 self.gpu_surface.setGeometry(self.rect())
                 self.gpu_surface.set_target_rect(self.image_rect())
                 if not self.gpu_surface.isVisible():
@@ -222,7 +242,12 @@ class RemoteCanvas(QWidget):
                     self.gpu_surface.lower()
                 self.gpu_surface.set_frame(frame)
                 return
-            # Fallback if GL surface unavailable
+            # Software QImage fallback if OpenGL surface is unavailable or failed
+            self._yuv_frame = None
+            try:
+                self.image = frame.to_qimage()
+            except Exception:
+                self.image = None
             self.update()
         else:
             self._yuv_frame = None
@@ -499,6 +524,7 @@ class RemoteSessionPage(QWidget):
 
         # Wire overlay interactions
         self.canvas.top_edge_hovered.connect(self.reveal_toolbar)
+        self.canvas.gpu_fallback.connect(self._on_gpu_fallback)
         self.handle.hovered.connect(self.reveal_toolbar)
         self.handle.clicked.connect(self.reveal_toolbar)
         self.toolbar.monitor_selected.connect(self.switch_monitor)
@@ -992,10 +1018,16 @@ class RemoteSessionPage(QWidget):
 
         threading.Thread(target=work, name="brioche-path", daemon=True).start()
 
+    def _on_gpu_fallback(self):
+        self._prefer_yuv = False
+        self.mailbox.prefer_yuv = False
+        if self.viewer is not None:
+            self.viewer.prefer_yuv = False
+
     def path_result(self, result):
         self._path_busy = False
         path = result["path"] if result["ready"] else "状态不可用"
-        self._path_text = f"TS · {path}"
+        self._path_text = f"EasyTier · {path}"
         self.toolbar.set_network_chip(self._path_text, relay="中继" in path)
         self.toolbar.network_chip.setToolTip(result.get("message", ""))
         self.toolbar.reposition()

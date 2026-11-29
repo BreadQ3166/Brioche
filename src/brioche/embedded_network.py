@@ -101,9 +101,27 @@ def _tune_tcp(sock):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
         pass
+    for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, 1 << 20)
+        except OSError:
+            pass
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     except OSError:
+        return
+    try:
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15)
+        elif hasattr(socket, "TCP_KEEPALIVE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 15)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 4)
+        if hasattr(socket, "SIO_KEEPALIVE_VALS") and hasattr(sock, "ioctl"):
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 15_000, 5_000))
+    except (OSError, AttributeError, ValueError):
         pass
 
 
@@ -194,6 +212,13 @@ class _TcpBridgeServer:
         self._thread = threading.Thread(target=self._accept_loop, name=f"brioche-et-tcp-{self.port}", daemon=True)
         self._thread.start()
 
+    def is_alive(self):
+        return not self._stop.is_set() and self._thread.is_alive()
+
+    def set_connector(self, connector):
+        with self._lock:
+            self._connector = connector
+
     def _accept_loop(self):
         while not self._stop.is_set():
             try:
@@ -206,8 +231,10 @@ class _TcpBridgeServer:
 
     def _handle(self, a):
         _tune_tcp(a)
+        with self._lock:
+            connector = self._connector
         try:
-            b = self._connector()
+            b = connector()
         except Exception:
             a.close()
             return
@@ -350,7 +377,9 @@ class EmbeddedNetwork:
         self._http_server = None
         self._inbound_tcp = None
         self._inbound_udp = None
+        self._inbound_udp_target = 0
         self._outbound_bridges = []
+        self._outbound_by_key = {}
         self._udp_rules = []
 
     @property
@@ -533,6 +562,7 @@ class EmbeddedNetwork:
         if self._inbound_udp is not None:
             self._inbound_udp.close()
             self._inbound_udp = None
+        self._inbound_udp_target = 0
 
     def status(self, peer_ip=None, probe=False):
         cfg = self.load_config()
@@ -643,6 +673,7 @@ class EmbeddedNetwork:
     def login(self, network_name=None, network_secret=None, peers=None, hostname=None):
         with self.lock:
             if network_name and network_secret:
+                self._close_outbound()
                 self._terminate()
                 self._save_config(network_name, network_secret, peers=peers, hostname=hostname)
             elif not self.load_config():
@@ -657,16 +688,24 @@ class EmbeddedNetwork:
             if host.stop_requested.is_set():
                 return
             self._start()
-            self._stop_host_bridges()
             self._start_discovery_http()
             host_port = int(host.port)
-            self._inbound_tcp = _TcpBridgeServer(
-                STREAM_PORT,
-                lambda p=host_port: socket.create_connection(("127.0.0.1", p), timeout=4.0),
-            )
             core_udp_port = int(getattr(host, "core_udp_port", 0) or 0)
-            if core_udp_port:
-                self._inbound_udp = _UdpRelayServer(UDP_STREAM_PORT, core_udp_port)
+            connector = lambda p=host_port: socket.create_connection(("127.0.0.1", p), timeout=4.0)
+            # Idempotent update: NEVER close active _inbound_tcp sockets during periodic refresh!
+            if self._inbound_tcp is not None and self._inbound_tcp.is_alive():
+                self._inbound_tcp.set_connector(connector)
+            else:
+                if self._inbound_tcp is not None:
+                    self._inbound_tcp.close()
+                self._inbound_tcp = _TcpBridgeServer(STREAM_PORT, connector)
+            if core_udp_port != self._inbound_udp_target:
+                if self._inbound_udp is not None:
+                    self._inbound_udp.close()
+                    self._inbound_udp = None
+                if core_udp_port:
+                    self._inbound_udp = _UdpRelayServer(UDP_STREAM_PORT, core_udp_port)
+                self._inbound_udp_target = core_udp_port
             self._shared = {
                 "port": host_port,
                 "udp_port": core_udp_port,
@@ -679,6 +718,20 @@ class EmbeddedNetwork:
         with self.lock:
             if not self._shared or not token or self._shared.get("token") == token:
                 self._stop_host_bridges()
+
+    def _get_or_create_outbound_bridge(self, socks_port, target_ip, remote_port):
+        key = (int(socks_port), str(target_ip), int(remote_port))
+        with self.lock:
+            existing = self._outbound_by_key.get(key)
+            if existing is not None and existing.is_alive():
+                return existing
+            bridge = _TcpBridgeServer(
+                0,
+                lambda sp=socks_port, ip=target_ip, rp=remote_port: socks5_connect(sp, ip, rp, timeout=8.0),
+            )
+            self._outbound_by_key[key] = bridge
+            self._outbound_bridges.append(bridge)
+            return bridge
 
     def open_peer(self, ip):
         with self.lock:
@@ -697,12 +750,7 @@ class EmbeddedNetwork:
         remote_port = int(info.get("port", STREAM_PORT))
         if not PIN_RE.match(pin) or not TOKEN_RE.match(token):
             raise RuntimeError("对方返回的设备凭据无效")
-        bridge = _TcpBridgeServer(
-            0,
-            lambda sp=socks_port, target_ip=ip, rp=remote_port: socks5_connect(sp, target_ip, rp, timeout=8.0),
-        )
-        with self.lock:
-            self._outbound_bridges.append(bridge)
+        bridge = self._get_or_create_outbound_bridge(socks_port, ip, remote_port)
         uri = access_uri("127.0.0.1", bridge.port, pin, token)
         parse_uri(uri)
         return uri
@@ -712,12 +760,7 @@ class EmbeddedNetwork:
         with self.lock:
             self._start()
             socks_port = self._socks_port
-        bridge = _TcpBridgeServer(
-            0,
-            lambda sp=socks_port, h=host, p=port: socks5_connect(sp, h, p, timeout=8.0),
-        )
-        with self.lock:
-            self._outbound_bridges.append(bridge)
+        bridge = self._get_or_create_outbound_bridge(socks_port, host, port)
         return access_uri("127.0.0.1", bridge.port, pin, token)
 
     def open_udp_tunnel(self, ip, port=UDP_STREAM_PORT):
@@ -754,6 +797,7 @@ class EmbeddedNetwork:
         for bridge in self._outbound_bridges:
             bridge.close()
         self._outbound_bridges.clear()
+        self._outbound_by_key.clear()
         self._udp_rules.clear()
 
     def _terminate(self):
