@@ -31,16 +31,8 @@ def adapt_config_for_path(config, mode, path_label=""):
             bitrate_mbps=capped_bitrate,
             match_display=config.match_display,
         )
-    # WAN P2P: cap initial burst at 12 Mbps; ABR can maintain smoothly without initial queue bloat
-    capped_bitrate = max(2, min(config.bitrate_mbps, 12))
-    if capped_bitrate == config.bitrate_mbps:
-        return config
-    return StreamConfig(
-        resolution=config.resolution,
-        fps=config.fps,
-        bitrate_mbps=capped_bitrate,
-        match_display=config.match_display,
-    )
+    # Direct WAN P2P honors user/per-device configured bitrate; live AIMD ABR handles any runtime congestion.
+    return config
 
 
 class AbrController:

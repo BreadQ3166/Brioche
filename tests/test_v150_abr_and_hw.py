@@ -22,7 +22,7 @@ class AbrAndPathTests(unittest.TestCase):
         self.assertEqual(adapt_config_for_path(cfg, "loopback", ""), cfg)
 
         p2p = adapt_config_for_path(cfg, "tailscale", "P2P 直连 · 12ms")
-        self.assertEqual((p2p.resolution, p2p.fps, p2p.bitrate_mbps), ("1440p", 60, 12))
+        self.assertEqual((p2p.resolution, p2p.fps, p2p.bitrate_mbps), ("1440p", 60, 16))
 
         relay = adapt_config_for_path(cfg, "tailscale", "EasyTier 中继 · 45ms")
         self.assertEqual((relay.resolution, relay.fps, relay.bitrate_mbps), ("1080p", 30, 3))
