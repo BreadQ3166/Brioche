@@ -203,3 +203,51 @@ class EasyTierEmbeddedNetworkTests(unittest.TestCase):
             ("enp4s0", "Realtek PCIe GbE Family Controller"),
         ):
             self.assertFalse(is_virtual_interface_name(name, human), (name, human))
+
+    def test_tcp_bridge_clears_connect_timeout_so_idle_sessions_never_drop(self):
+        import socket
+        import time
+        from brioche.embedded_network import _TcpBridgeServer
+
+        backend = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        backend.bind(("127.0.0.1", 0))
+        backend.listen(2)
+        bport = backend.getsockname()[1]
+        stop = threading.Event()
+
+        def delayed_echo():
+            backend.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    c, _ = backend.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    c.settimeout(3.0)
+                    msg = c.recv(64)
+                    # Sleep LONGER than the 0.15s connect timeout returned by connector!
+                    time.sleep(0.45)
+                    c.sendall(msg)
+                except OSError:
+                    pass
+                finally:
+                    c.close()
+
+        threading.Thread(target=delayed_echo, daemon=True).start()
+        bridge = _TcpBridgeServer(
+            0,
+            lambda: socket.create_connection(("127.0.0.1", bport), timeout=0.15),
+        )
+        try:
+            cli = socket.create_connection(("127.0.0.1", bridge.port), timeout=2.0)
+            cli.settimeout(2.0)
+            cli.sendall(b"survive-idle-delay")
+            reply = cli.recv(64)
+            cli.close()
+            self.assertEqual(reply, b"survive-idle-delay")
+        finally:
+            stop.set()
+            bridge.close()
+            backend.close()

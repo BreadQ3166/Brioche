@@ -248,6 +248,14 @@ class Host:
                 self.web_port = gateway.port
             self.status(f"等待连接 · 端口 {self.port}")
             self.ready.set()
+            if self.encoder in ("auto", "h264_nvenc"):
+                def _prewarm_nvenc():
+                    try:
+                        from .hardware_media import executable, nvenc_available
+                        nvenc_available(executable())
+                    except Exception:
+                        pass
+                threading.Thread(target=_prewarm_nvenc, name="brioche-nvenc-prewarm", daemon=True).start()
             if self.stop_requested.is_set():
                 self.stop_event.set()
             async with server:
@@ -1011,6 +1019,7 @@ class Viewer:
                     raise ProtocolError("切换显示器超时，请断开后重新连接")
                 if kind == VIDEO:
                     byte_count += len(payload)
+                    decoder.output_format = "yuv" if self.prefer_yuv else "bgra"
                     decoded = decoder.decode(payload)
                     decode_ms += decoder.decode_ms
                     convert_ms += decoder.convert_ms

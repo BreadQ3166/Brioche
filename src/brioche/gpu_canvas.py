@@ -404,6 +404,8 @@ class GpuYuvSurface(QOpenGLWidget):
             )
             tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
             tex.allocateStorage()
+            if not tex.isCreated() or tex.textureId() == 0:
+                raise RuntimeError("OpenGL YUV texture allocation failed")
             self._textures[idx] = tex
         self._tex_dims = (width, height, chroma)
 

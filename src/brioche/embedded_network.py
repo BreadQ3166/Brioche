@@ -15,6 +15,7 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
+from . import __version__
 from .security import access_uri, data_dir, parse_uri
 
 DISCOVERY_PORT = 47984
@@ -22,9 +23,8 @@ STREAM_PORT = 47985
 UDP_STREAM_PORT = 47987
 
 DEFAULT_EASYTIER_PEERS = (
-    "tcp://183.230.36.171:11010",
     "tcp://easytier.weiai.org.cn:11010",
-    "tcp://et.sumnight.top:11010",
+    "tcp://183.230.36.171:11010",
     "tcp://225284.xyz:11010",
 )
 
@@ -171,20 +171,30 @@ def socks5_http_get_json(socks_port, dst_ip, dst_port, path, timeout=2.5):
         sock.settimeout(timeout)
         req = f"GET {path} HTTP/1.1\r\nHost: {dst_ip}:{dst_port}\r\nConnection: close\r\n\r\n"
         sock.sendall(req.encode("ascii"))
-        chunks = []
-        total = 0
-        while total < 16384:
+        buf = bytearray()
+        sep = -1
+        content_length = None
+        while len(buf) < 16384:
             part = sock.recv(4096)
             if not part:
                 break
-            chunks.append(part)
-            total += len(part)
-        raw = b"".join(chunks)
-        sep = raw.find(b"\r\n\r\n")
+            buf.extend(part)
+            if sep < 0:
+                sep = buf.find(b"\r\n\r\n")
+                if sep >= 0:
+                    hdr = buf[:sep].decode("latin1", errors="replace")
+                    for line in hdr.splitlines()[1:]:
+                        if line.lower().startswith("content-length:"):
+                            val = line.split(":", 1)[1].strip()
+                            if val.isdigit():
+                                content_length = int(val)
+                            break
+            if sep >= 0 and content_length is not None and len(buf) >= sep + 4 + content_length:
+                break
         if sep < 0:
             raise RuntimeError("无效 HTTP 响应")
-        header = raw[:sep].decode("latin1", errors="replace")
-        body = raw[sep + 4 :]
+        header = bytes(buf[:sep]).decode("latin1", errors="replace")
+        body = bytes(buf[sep + 4 : sep + 4 + content_length] if content_length is not None else buf[sep + 4 :])
         status_line = header.splitlines()[0] if header else ""
         parts = status_line.split()
         code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
@@ -230,6 +240,7 @@ class _TcpBridgeServer:
             threading.Thread(target=self._handle, args=(client,), daemon=True).start()
 
     def _handle(self, a):
+        a.settimeout(None)
         _tune_tcp(a)
         with self._lock:
             connector = self._connector
@@ -238,6 +249,9 @@ class _TcpBridgeServer:
         except Exception:
             a.close()
             return
+        # Always clear any connect-phase timeout (e.g. socket.create_connection(..., timeout=4.0))
+        # so long-lived TLS/video sessions never terminate on idle intervals!
+        b.settimeout(None)
         _tune_tcp(b)
         with self._lock:
             if self._stop.is_set():
@@ -249,8 +263,11 @@ class _TcpBridgeServer:
 
         def pipe(src, dst):
             try:
-                while True:
-                    data = src.recv(65536)
+                while not self._stop.is_set():
+                    try:
+                        data = src.recv(65536)
+                    except socket.timeout:
+                        continue
                     if not data:
                         break
                     dst.sendall(data)
@@ -457,7 +474,6 @@ class EmbeddedNetwork:
             "--network-secret",
             cfg["network_secret"],
             "--latency-first",
-            "--enable-kcp-proxy",
             "--socks5",
             str(self._socks_port),
             "--rpc-portal",
@@ -507,6 +523,12 @@ class EmbeddedNetwork:
         net = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 5.0
+
+            def setup(self):
+                self.request.settimeout(5.0)
+                super().setup()
+
             def log_message(self, fmt, *args):
                 return
 
@@ -521,7 +543,7 @@ class EmbeddedNetwork:
                     busy = False
                     if info and info.get("_host") is not None:
                         busy = bool(info["_host"].session_gate.active)
-                    payload = {"product": "Brioche/1.4", "sharing": bool(info), "busy": busy}
+                    payload = {"product": "Brioche/1.4", "version": __version__, "sharing": bool(info), "busy": busy}
                     body = json.dumps(payload).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -536,6 +558,7 @@ class EmbeddedNetwork:
                 busy = bool(info["_host"].session_gate.active) if info.get("_host") is not None else False
                 payload = {
                     "product": "Brioche/1.4",
+                    "version": __version__,
                     "port": STREAM_PORT,
                     "udp_port": UDP_STREAM_PORT if info.get("udp_port") else 0,
                     "pin": info["pin"],
@@ -691,7 +714,13 @@ class EmbeddedNetwork:
             self._start_discovery_http()
             host_port = int(host.port)
             core_udp_port = int(getattr(host, "core_udp_port", 0) or 0)
-            connector = lambda p=host_port: socket.create_connection(("127.0.0.1", p), timeout=4.0)
+
+            def _connect_local(p=host_port):
+                sock = socket.create_connection(("127.0.0.1", p), timeout=4.0)
+                sock.settimeout(None)
+                return sock
+
+            connector = _connect_local
             # Idempotent update: NEVER close active _inbound_tcp sockets during periodic refresh!
             if self._inbound_tcp is not None and self._inbound_tcp.is_alive():
                 self._inbound_tcp.set_connector(connector)

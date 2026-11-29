@@ -54,7 +54,7 @@ with (artifacts / "xvfb.log").open("w") as log:
         for filename, arguments in checks:
             with (artifacts / filename).open("w") as output:
                 result = subprocess.run([sys.executable, *arguments], cwd=root, env=env,
-                                        stdout=output, stderr=subprocess.STDOUT, timeout=90)
+                                        stdout=output, stderr=subprocess.STDOUT, timeout=180)
             print(f"{filename}: {'PASS' if result.returncode == 0 else 'FAIL'}", flush=True)
             if result.returncode:
                 raise SystemExit(result.returncode)

@@ -81,9 +81,11 @@ private class LocalSocksBridge(
         try {
             a.tcpNoDelay = true
             a.keepAlive = true
+            runCatching { a.sendBufferSize = 512 * 1024; a.receiveBufferSize = 512 * 1024 }
             b = EmbeddedNetwork.socks5Connect(socksPort, targetIp, targetPort, timeoutMs = 8000)
             b.tcpNoDelay = true
             b.keepAlive = true
+            runCatching { b.sendBufferSize = 512 * 1024; b.receiveBufferSize = 512 * 1024 }
             val upstream = b
             val t1 = Thread({ copyStream(a, upstream) }, "brioche-et-up").apply { isDaemon = true; start() }
             val t2 = Thread({ copyStream(upstream, a) }, "brioche-et-dn").apply { isDaemon = true; start() }
@@ -129,9 +131,8 @@ class EmbeddedNetwork private constructor(private val appContext: Context) {
         const val STREAM_PORT = 47985
 
         val DEFAULT_PEERS = listOf(
-            "tcp://183.230.36.171:11010",
             "tcp://easytier.weiai.org.cn:11010",
-            "tcp://et.sumnight.top:11010",
+            "tcp://183.230.36.171:11010",
             "tcp://225284.xyz:11010",
         )
 
@@ -222,12 +223,39 @@ class EmbeddedNetwork private constructor(private val appContext: Context) {
                 val req = "GET $path HTTP/1.1\r\nHost: $dstIp:$dstPort\r\nConnection: close\r\n\r\n"
                 s.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
                 s.getOutputStream().flush()
-                val raw = s.getInputStream().readBytes().toString(Charsets.UTF_8)
-                val idx = raw.indexOf("\r\n\r\n")
-                if (idx < 0) return Pair(0, JSONObject())
-                val statusLine = raw.substring(0, idx).lineSequence().firstOrNull().orEmpty()
+                val inp = s.getInputStream()
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(4096)
+                var sep = -1
+                var contentLength = -1
+                while (out.size() < 16384) {
+                    val n = inp.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    val cur = out.toByteArray()
+                    if (sep < 0) {
+                        val txt = cur.toString(Charsets.ISO_8859_1)
+                        val idx = txt.indexOf("\r\n\r\n")
+                        if (idx >= 0) {
+                            sep = idx
+                            txt.substring(0, idx).lineSequence().drop(1).forEach { line ->
+                                if (line.startsWith("content-length:", ignoreCase = true)) {
+                                    contentLength = line.substringAfter(':').trim().toIntOrNull() ?: -1
+                                }
+                            }
+                        }
+                    }
+                    if (sep >= 0 && contentLength >= 0 && cur.size >= sep + 4 + contentLength) {
+                        break
+                    }
+                }
+                val rawBytes = out.toByteArray()
+                if (sep < 0) return Pair(0, JSONObject())
+                val header = String(rawBytes, 0, sep, Charsets.ISO_8859_1)
+                val bodyLen = if (contentLength >= 0) minOf(contentLength, rawBytes.size - sep - 4) else (rawBytes.size - sep - 4)
+                val statusLine = header.lineSequence().firstOrNull().orEmpty()
                 val code = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 0
-                val body = raw.substring(idx + 4)
+                val body = String(rawBytes, sep + 4, maxOf(0, bodyLen), Charsets.UTF_8)
                 if (code != 200) return Pair(code, JSONObject())
                 return Pair(code, JSONObject(body))
             }
@@ -300,7 +328,6 @@ class EmbeddedNetwork private constructor(private val appContext: Context) {
             "--network-name", netName,
             "--network-secret", netSecret,
             "--latency-first",
-            "--enable-kcp-proxy",
             "--socks5", socksPort.toString(),
             "--rpc-portal", "127.0.0.1:$rpcPort",
             "--disable-env-parsing",
