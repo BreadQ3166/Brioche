@@ -221,19 +221,28 @@ def create_encoder(config, encoder="libx264", monitor_index=1):
             media.fallback_reason='VideoToolbox 不可用，使用软件 H.264'
             return media
     if encoder in ("auto", "h264_nvenc"):
-        from .hardware_media import HardwareEncoder, executable, select_hardware_encoder, nvenc_available
+        from .hardware_media import (
+            HardwareEncoder,
+            candidate_hardware_encoders,
+            executable,
+            nvenc_available,
+        )
         path = executable()
         if encoder == "h264_nvenc":
             if nvenc_available(path):
                 return HardwareEncoder(config, monitor_index, path, hw_codec="h264_nvenc")
             raise RuntimeError("当前媒体后端或驱动不支持 NVENC，请使用自动或软件编码")
-        hw_codec = select_hardware_encoder(path, monitor_index=monitor_index)
-        if hw_codec:
+        hw_errors = []
+        for hw_codec in candidate_hardware_encoders(path, monitor_index=monitor_index):
             try:
                 return HardwareEncoder(config, monitor_index, path, hw_codec=hw_codec)
-            except (RuntimeError, ValueError, OSError):
-                pass
+            except (RuntimeError, ValueError, OSError) as exc:
+                hw_errors.append(str(exc)[:90])
         media = DesktopEncoder(config, "libx264", monitor_index)
-        media.fallback_reason = "硬件后端未就绪，使用软件 H.264"
+        media.fallback_reason = (
+            f"硬件后端回退（{'；'.join(hw_errors)}），使用软件 H.264"
+            if hw_errors
+            else "硬件后端未就绪，使用软件 H.264"
+        )
         return media
     return DesktopEncoder(config,encoder,monitor_index)

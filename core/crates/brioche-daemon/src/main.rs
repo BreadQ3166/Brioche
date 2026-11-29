@@ -52,6 +52,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("view") => run_view_cli(&args[2..]),
+        Some("capture-raw") => run_capture_raw(&args[2..]),
         Some("host") => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -1229,4 +1230,102 @@ async fn run_bench_udp(args: &[String]) {
         latency_p99_ms: (pct(0.99) * 1000.0).round() / 1000.0,
     };
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
+}
+
+/// Stream tightly-packed raw BGRA frames to stdout for zero-copy OS-pipe feeding into FFmpeg HW encoders
+/// (eliminates Windows gdigrab DPI-scaling bugs and 15 FPS GDI bottlenecks via native DXGI duplication).
+fn run_capture_raw(args: &[String]) {
+    use std::io::Write;
+
+    let monitor_id: u32 = arg_val(args, "--monitor")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let fps: u32 = arg_val(args, "--fps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60)
+        .clamp(1, 144);
+
+    let mut capturer = match brioche_capture::open_capturer(monitor_id) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({"ready": false, "error": e.to_string()})
+            );
+            std::process::exit(1);
+        }
+    };
+    let mon = capturer.monitor().clone();
+    let backend = if cfg!(target_os = "windows") {
+        "dxgi"
+    } else if cfg!(target_os = "linux") {
+        "x11-shm"
+    } else {
+        "cg"
+    };
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "ready": true,
+            "width": mon.width,
+            "height": mon.height,
+            "left": mon.left,
+            "top": mon.top,
+            "backend": backend,
+        })
+    );
+    let _ = std::io::stderr().flush();
+
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::with_capacity(
+        (mon.width as usize * mon.height as usize * 4).min(16 * 1024 * 1024),
+        stdout.lock(),
+    );
+    let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
+    let expected_row = mon.width as usize * 4;
+
+    loop {
+        let started = Instant::now();
+        match capturer.grab_frame_ref() {
+            Ok(frame) => {
+                if frame.width != mon.width || frame.height != mon.height {
+                    break;
+                }
+                let write_res = if frame.stride as usize == expected_row {
+                    out.write_all(&frame.bgra[..expected_row * mon.height as usize])
+                } else {
+                    let mut res = Ok(());
+                    for row in 0..mon.height as usize {
+                        let start = row * frame.stride as usize;
+                        if let Err(e) = out.write_all(&frame.bgra[start..start + expected_row]) {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                    res
+                };
+                if write_res.is_err() || out.flush().is_err() {
+                    break;
+                }
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(80));
+                match brioche_capture::open_capturer(monitor_id) {
+                    Ok(replacement) => {
+                        if replacement.monitor().width != mon.width
+                            || replacement.monitor().height != mon.height
+                        {
+                            break;
+                        }
+                        capturer = replacement;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        if elapsed < frame_interval {
+            std::thread::sleep(frame_interval - elapsed);
+        }
+    }
 }

@@ -89,6 +89,69 @@ class FastEncoderAndHwCacheTests(unittest.TestCase):
         finally:
             _FAILED_HW_CACHE.clear()
 
+    def test_windows_hardware_encoder_uses_dxgi_rawvideo_and_annexb_h264_pipe(self):
+        import io
+        import sys
+        from brioche.hardware_media import HardwareEncoder, candidate_hardware_encoders
+
+        captured_cmd = []
+
+        class FakeCapProc:
+            def __init__(self):
+                self.stdout = io.BytesIO(b"")
+                self.stderr = io.BytesIO(b"")
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        class FakeFfmpegProc:
+            def __init__(self, cmd, **kwargs):
+                captured_cmd.extend(cmd)
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(b"")
+                self.stderr = io.BytesIO(b"")
+
+            def poll(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_read_annexb(self):
+            self.ready.set()
+
+        fake_monitors = [{"id": 1, "left": 0, "top": 0, "width": 2560, "height": 1600}]
+        fake_dxgi = {"ready": True, "width": 2560, "height": 1600, "left": 0, "top": 0, "backend": "dxgi"}
+        with (
+            patch.object(sys, "platform", "win32"),
+            patch("brioche.hardware_media.list_monitors", return_value=fake_monitors),
+            patch("brioche.hardware_media._start_dxgi_capture_process", return_value=(FakeCapProc(), fake_dxgi)),
+            patch("brioche.hardware_media.subprocess.Popen", side_effect=FakeFfmpegProc),
+            patch.object(HardwareEncoder, "_read_annexb", fake_read_annexb),
+            patch("brioche.hardware_media.nvenc_available", return_value=True),
+            patch("brioche.hardware_media.mf_available", return_value=True),
+        ):
+            self.assertEqual(candidate_hardware_encoders("/fake/ffmpeg", 1), ["h264_nvenc", "h264_mf"])
+            enc = HardwareEncoder(StreamConfig("1080p", 60, 12), 1, path="/fake/ffmpeg", hw_codec="h264_mf")
+            self.assertEqual(enc.capture.backend, "dxgi-pipe")
+            self.assertEqual(enc.encoder_name, "MediaFoundation · FFmpeg")
+            enc.close()
+
+        self.assertIn("rawvideo", captured_cmd)
+        self.assertNotIn("gdigrab", captured_cmd)
+        self.assertIn("h264", captured_cmd)
+        self.assertNotIn("nut", captured_cmd)
+        self.assertIn("h264_mf", captured_cmd)
+
 
 class EasyTierProbeAndHudTests(unittest.TestCase):
     def test_probe_peer_nodes_orders_reachable_before_unreachable(self):
