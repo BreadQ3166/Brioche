@@ -103,6 +103,8 @@ else:
         "--pkg-config=pkg-config",
         "--enable-d3d11va",
         "--enable-dxva2",
+        "--enable-mediafoundation",
+        "--enable-encoder=h264_mf,hevc_mf",
         "--enable-hwaccel=h264_d3d11va,hevc_d3d11va,h264_d3d11va2,hevc_d3d11va2,h264_dxva2,hevc_dxva2",
         "--enable-indev=gdigrab,lavfi",
         "--extra-ldflags=-static -static-libgcc",

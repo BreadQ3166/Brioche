@@ -249,13 +249,13 @@ class Host:
             self.status(f"等待连接 · 端口 {self.port}")
             self.ready.set()
             if self.encoder in ("auto", "h264_nvenc"):
-                def _prewarm_nvenc():
+                def _prewarm_hw():
                     try:
-                        from .hardware_media import executable, nvenc_available
-                        nvenc_available(executable())
+                        from .hardware_media import executable, select_hardware_encoder
+                        select_hardware_encoder(executable(), monitor_index=self.monitor)
                     except Exception:
                         pass
-                threading.Thread(target=_prewarm_nvenc, name="brioche-nvenc-prewarm", daemon=True).start()
+                threading.Thread(target=_prewarm_hw, name="brioche-hw-prewarm", daemon=True).start()
             if self.stop_requested.is_set():
                 self.stop_event.set()
             async with server:
@@ -402,7 +402,8 @@ class Host:
                     audio_stream = candidate
                     audio_ready = True
             state = {"stream_id": 0, "monitor": self.monitor, "pending": None,
-                     "switching": False, "last_switch": 0.0, "monitors": monitors}
+                     "switching": False, "last_switch": 0.0, "monitors": monitors,
+                     "rtt_ms": None}
             await send(writer, pack_control(stream_info(media, monitors, self.monitor, 0, self.view_only, files=self.files_enabled, clipboard=self.clipboard_enabled, audio=audio_ready)), lock=write_lock)
             self.on_session_state({
                 "active": True,
@@ -413,9 +414,12 @@ class Host:
             })
             self.status(f"正在共享 · {media.width}×{media.height} · 上限 {config.fps} FPS")
             receiver = asyncio.create_task(self._receive_input(reader, writer, sink, state, write_lock))
-            interval = 1 / config.fps
+            from .abr import AbrController
+            abr = AbrController(config.bitrate_mbps, config.fps)
+            interval = 1 / abr.effective_fps
             frames, process_ms, report_at = 0, 0.0, time.monotonic()
             send_ms = 0.0
+            max_send_ms = 0.0
             age_ms, age_frames = 0.0, 0
             while not receiver.done():
                 started = time.monotonic()
@@ -444,8 +448,11 @@ class Host:
                         await send(writer, pack_control(stream_info(
                             media, monitors, selected, state["stream_id"], self.view_only, "stream", request, files=self.files_enabled, clipboard=self.clipboard_enabled, audio=audio_ready)), lock=write_lock)
                         self.status(f"正在共享显示器 {selected} · {media.width}×{media.height}")
+                        abr = AbrController(config.bitrate_mbps, config.fps)
+                        interval = 1 / abr.effective_fps
                         frames, process_ms, report_at = 0, 0.0, time.monotonic()
                         send_ms = 0.0
+                        max_send_ms = 0.0
                         age_ms, age_frames = 0.0, 0
                     finally:
                         state["switching"] = False
@@ -463,19 +470,32 @@ class Host:
                     age_frames += 1
                 for packet in packets:
                     await send(writer, pack_video(packet), lock=write_lock)
-                send_ms += (time.perf_counter() - sending) * 1000
+                pkt_send_ms = (time.perf_counter() - sending) * 1000
+                send_ms += pkt_send_ms
+                if pkt_send_ms > max_send_ms:
+                    max_send_ms = pkt_send_ms
                 frames += bool(packets)
                 process_ms += elapsed
                 now = time.monotonic()
                 if now - report_at >= 1:
+                    avg_send_ms = send_ms / max(frames, 1)
+                    if codec == "h264":
+                        changed, target_bps, eff_fps = abr.observe(
+                            avg_send_ms, max_send_ms, state.get("rtt_ms")
+                        )
+                        interval = 1 / max(10, eff_fps)
+                        if changed and hasattr(media, "set_bitrate"):
+                            await self.loop.run_in_executor(executor, media.set_bitrate, target_bps)
                     await send(writer, pack_control({
                         "type": "stats", "encoded_fps": round(frames / (now - report_at), 1),
                         "capture_encode_ms": round(process_ms / max(frames, 1), 2),
-                        "send_ms": round(send_ms / max(frames, 1), 2),
+                        "send_ms": round(avg_send_ms, 2),
                         "capture_age_ms": round(age_ms / age_frames, 2) if age_frames else None,
+                        **(abr.stats_payload() if codec == "h264" else {}),
                     }), lock=write_lock)
                     frames, process_ms, report_at = 0, 0.0, now
                     send_ms = 0.0
+                    max_send_ms = 0.0
                     age_ms, age_frames = 0.0, 0
                 if not getattr(media, "paced", False):
                     await asyncio.sleep(max(0, interval - (time.monotonic() - started)))
@@ -766,6 +786,9 @@ class Host:
                 stamp = message.get("stamp")
                 if type(stamp) not in (float, int):
                     raise ProtocolError("无效 ping")
+                rtt_val = message.get("rtt_ms")
+                if type(rtt_val) in (float, int) and 0 <= rtt_val < 60000:
+                    state["rtt_ms"] = float(rtt_val)
                 await send(writer, pack_control({"type": "pong", "stamp": stamp}), lock=write_lock)
             elif message["type"] == "input":
                 if sink and (message.get("event") == "release" or (
@@ -893,6 +916,7 @@ class Viewer:
         self._switch_started = 0.0
         self.monitors = []
         self._connected_once = False
+        self._last_rtt_ms = None
 
     def start(self):
         if self.thread:
@@ -1044,7 +1068,9 @@ class Viewer:
                     if self.audio_enabled:
                         self.on_audio(payload)
                 elif payload["type"] == "pong":
-                    self.on_stats({"rtt_ms": round((time.monotonic() - payload["stamp"]) * 1000, 1)})
+                    rtt = round((time.monotonic() - payload["stamp"]) * 1000, 1)
+                    self._last_rtt_ms = rtt
+                    self.on_stats({"rtt_ms": rtt})
                 elif payload["type"] == "stats":
                     self.on_stats(payload)
                 elif payload["type"] == "stream":
@@ -1119,7 +1145,10 @@ class Viewer:
                 await send(writer, pack_control(command))
             now = time.monotonic()
             if now - last_ping >= 2:
-                await send(writer, pack_control({"type": "ping", "stamp": now}))
+                ping_msg = {"type": "ping", "stamp": now}
+                if self._last_rtt_ms is not None:
+                    ping_msg["rtt_ms"] = self._last_rtt_ms
+                await send(writer, pack_control(ping_msg))
                 last_ping = now
             await asyncio.sleep(0.005)
 

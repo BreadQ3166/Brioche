@@ -41,28 +41,10 @@ class DesktopEncoder:
             self.height = max(2, int(self.capture_height * scale) // 2 * 2)
             self.encoder_name = encoder
             self.codec_name = "mjpeg" if encoder == "mjpeg" else "h264"
-            self.codec = av.CodecContext.create(encoder, "w")
-            self.codec.width, self.codec.height = self.width, self.height
-            self.codec.pix_fmt = "yuvj420p" if encoder == "mjpeg" else "yuv420p"
-            self.codec.time_base = Fraction(1, config.fps)
-            self.codec.framerate = Fraction(config.fps, 1)
-            self.codec.bit_rate = config.bitrate_mbps * 1_000_000
-            self.codec.gop_size = max(30, config.fps * 2) if encoder == "h264_videotoolbox" else config.fps
-            self.codec.max_b_frames = 0
-            self.interpolation = "BICUBIC"
-            if encoder == "libx264":
-                self.codec.thread_count = min(8, os.cpu_count() or 1)
-                self.codec.options = {"preset": "ultrafast", "tune": "zerolatency",
-                                      "forced-idr": "1",
-                                      "x264-params": "repeat-headers=1:scenecut=0"}
-            elif encoder == "h264_nvenc":
-                self.codec.options = {"preset": "p1", "tune": "ull", "zerolatency": "1"}
-            elif encoder == "h264_videotoolbox":
-                self.codec.options = {"realtime": "1", "allow_sw": "0"}
-            elif encoder == "mjpeg":
-                self.codec.thread_count = 1
-                self.codec.options = {"qmin": "4", "qmax": "8"}
-            self.codec.open()
+            self._config_fps = int(config.fps)
+            self._bitrate_bps = int(config.bitrate_mbps * 1_000_000)
+            self.interpolation = "FAST_BILINEAR"
+            self.codec = self._open_codec(self._bitrate_bps)
             self.pts = 0
             self.idle_pacing = (
                 bool(idle_pacing)
@@ -72,9 +54,57 @@ class DesktopEncoder:
             self._idle_warmup = max(15, int(config.fps))
             self._last_sig = None
             self._last_encoded_at = 0.0
+            self._force_next_idr = False
         except Exception:
             self.capture.close()
             raise
+
+    def _open_codec(self, bitrate_bps):
+        encoder = self.encoder_name
+        codec = av.CodecContext.create(encoder, "w")
+        codec.width, codec.height = self.width, self.height
+        codec.pix_fmt = "yuvj420p" if encoder == "mjpeg" else "yuv420p"
+        codec.time_base = Fraction(1, self._config_fps)
+        codec.framerate = Fraction(self._config_fps, 1)
+        codec.bit_rate = max(500_000, int(bitrate_bps))
+        codec.gop_size = max(30, self._config_fps * 2) if encoder == "h264_videotoolbox" else self._config_fps
+        codec.max_b_frames = 0
+        if encoder == "libx264":
+            codec.thread_count = min(8, os.cpu_count() or 1)
+            codec.options = {
+                "preset": "ultrafast",
+                "tune": "zerolatency",
+                "forced-idr": "1",
+                "slices": "4",
+                "rc-lookahead": "0",
+                "sync-lookahead": "0",
+                "x264-params": "repeat-headers=1:scenecut=0:rc-lookahead=0:sync-lookahead=0",
+            }
+        elif encoder == "h264_nvenc":
+            codec.options = {"preset": "p1", "tune": "ull", "zerolatency": "1"}
+        elif encoder == "h264_videotoolbox":
+            codec.options = {"realtime": "1", "allow_sw": "0"}
+        elif encoder == "mjpeg":
+            codec.thread_count = 1
+            codec.options = {"qmin": "4", "qmax": "8"}
+        codec.open()
+        return codec
+
+    def set_bitrate(self, bitrate_bps):
+        """Dynamically adjust target bitrate (re-opens libx264 cleanly with IDR on ABR shifts)."""
+        if self.codec_name != "h264" or self.codec is None:
+            return False
+        target = max(800_000, min(80_000_000, int(bitrate_bps)))
+        if abs(target - self._bitrate_bps) < 250_000:
+            return False
+        try:
+            replacement = self._open_codec(target)
+        except Exception:
+            return False
+        self.codec = replacement
+        self._bitrate_bps = target
+        self._force_next_idr = True
+        return True
 
     def frame(self, force_keyframe=False):
         primed = getattr(self, '_primed', None)
@@ -85,6 +115,9 @@ class DesktopEncoder:
         image = self.initial_image
         self.initial_image = None
         if image is None:image = self.capture.grab()
+        if self._force_next_idr:
+            force_keyframe = True
+            self._force_next_idr = False
         now = time.monotonic()
         if self.idle_pacing and not force_keyframe and self.pts >= self._idle_warmup:
             sig = _frame_signature(image)
@@ -188,16 +221,19 @@ def create_encoder(config, encoder="libx264", monitor_index=1):
             media.fallback_reason='VideoToolbox 不可用，使用软件 H.264'
             return media
     if encoder in ("auto", "h264_nvenc"):
-        from .hardware_media import HardwareEncoder, executable, nvenc_available
-        path=executable()
-        if nvenc_available(path):
-            try:
-                return HardwareEncoder(config,monitor_index,path)
-            except (RuntimeError,ValueError,OSError):
-                if encoder=="h264_nvenc":raise
-        elif encoder=="h264_nvenc":
+        from .hardware_media import HardwareEncoder, executable, select_hardware_encoder, nvenc_available
+        path = executable()
+        if encoder == "h264_nvenc":
+            if nvenc_available(path):
+                return HardwareEncoder(config, monitor_index, path, hw_codec="h264_nvenc")
             raise RuntimeError("当前媒体后端或驱动不支持 NVENC，请使用自动或软件编码")
-        media=DesktopEncoder(config,"libx264",monitor_index)
-        media.fallback_reason="硬件后端未就绪，使用软件 H.264"
+        hw_codec = select_hardware_encoder(path, monitor_index=monitor_index)
+        if hw_codec:
+            try:
+                return HardwareEncoder(config, monitor_index, path, hw_codec=hw_codec)
+            except (RuntimeError, ValueError, OSError):
+                pass
+        media = DesktopEncoder(config, "libx264", monitor_index)
+        media.fallback_reason = "硬件后端未就绪，使用软件 H.264"
         return media
     return DesktopEncoder(config,encoder,monitor_index)

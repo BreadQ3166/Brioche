@@ -686,6 +686,7 @@ class PerformanceHUD(QFrame):
             ("encoder", "编码 / 采集"),
             ("fps", "绘制 / 解 / 编"),
             ("network", "RTT / 码率"),
+            ("abr", "ABR 自适应"),
             ("host_ms", "采集编 / 发等"),
             ("client_ms", "解 / 转 / 绘"),
             ("age", "主机帧龄"),
@@ -718,6 +719,19 @@ class PerformanceHUD(QFrame):
         self.fields["network"].setText(
             f"{stats.get('rtt_ms', '—')} ms · {stats.get('mbps', '—')} Mbps"
         )
+        abr_mbps = stats.get("abr_mbps")
+        abr_fps = stats.get("abr_fps")
+        abr_state = stats.get("abr_state")
+        if abr_mbps is not None:
+            state_txt = {
+                "optimal": "最佳",
+                "adapting": "调节中",
+                "recovering": "恢复中",
+                "congested": "弱网降速",
+            }.get(abr_state, abr_state or "")
+            self.fields["abr"].setText(f"{abr_mbps} Mbps · {abr_fps or '—'} FPS ({state_txt})")
+        else:
+            self.fields["abr"].setText("—")
         self.fields["host_ms"].setText(
             f"{stats.get('capture_encode_ms', '—')} / {stats.get('send_ms', '—')} ms"
         )

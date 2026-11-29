@@ -57,10 +57,14 @@ class DesktopCapture:
         if plane.line_size == row_size:
             plane.update(pixels)
         else:
-            padded = bytearray(plane.buffer_size)
-            for row in range(shot.height):
-                padded[row * plane.line_size:row * plane.line_size + row_size] = pixels[row * row_size:(row + 1) * row_size]
-            plane.update(padded)
+            pad = b"\x00" * (plane.line_size - row_size)
+            mv = memoryview(pixels)
+            plane.update(
+                b"".join(
+                    bytes(mv[row * row_size : (row + 1) * row_size]) + pad
+                    for row in range(shot.height)
+                )
+            )
         return image
 
     def close(self):

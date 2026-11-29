@@ -523,10 +523,14 @@ class AddLanDeviceDialog(QDialog):
 class EasyTierLoginDialog(QDialog):
     """Modal dialog to sign into an EasyTier P2P mesh network (zero browser / zero TUN)."""
 
+    _probe_done = Signal(list)
+
     def __init__(self, initial_name="", initial_secret="", initial_peers="", parent=None):
         super().__init__(parent)
         self.setWindowTitle("登录 EasyTier 全球直连网络")
-        self.setFixedWidth(500)
+        self.setFixedWidth(520)
+        self._probing = False
+        self._probe_done.connect(self._apply_probe_results)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 20)
         layout.setSpacing(10)
@@ -536,7 +540,7 @@ class EasyTierLoginDialog(QDialog):
         layout.addWidget(title)
 
         hint = QLabel(
-            "所有填入相同「网络名称」和「网络密钥」的设备（Ubuntu / Windows / macOS / Android）会自动加密组网，优先 P2P 直连并自动启用 KCP 加速，免安装客户端与管理员权限。"
+            "所有填入相同「网络名称」和「网络密钥」的设备（Ubuntu / Windows / macOS / Android）会自动加密组网，优先 P2P 低延迟直连，免安装客户端与管理员权限。"
         )
         hint.setObjectName("muted")
         hint.setWordWrap(True)
@@ -545,7 +549,7 @@ class EasyTierLoginDialog(QDialog):
         lbl_name = QLabel("网络名称（相当于账号 / 房间名）")
         lbl_name.setObjectName("sectionLabel")
         self.name_input = QLineEdit(initial_name)
-        self.name_input.setPlaceholderText("例如：bread-home（至少 3 个字符）")
+        self.name_input.setPlaceholderText("例如：bread-home（建议独特名称，至少 3 个字符）")
         layout.addWidget(lbl_name)
         layout.addWidget(self.name_input)
 
@@ -557,12 +561,25 @@ class EasyTierLoginDialog(QDialog):
         layout.addWidget(lbl_secret)
         layout.addWidget(self.secret_input)
 
-        lbl_peers = QLabel("引导 / 中继节点（默认内置低延迟公共节点，可改为自建节点）")
+        lbl_peers = QLabel("引导 / 中继节点（默认内置低延迟国内节点，支持自建 VPS：tcp://你的IP:11010）")
         lbl_peers.setObjectName("sectionLabel")
-        self.peers_input = QLineEdit(initial_peers)
-        self.peers_input.setPlaceholderText("tcp://183.230.36.171:11010, tcp://et.sumnight.top:11010")
         layout.addWidget(lbl_peers)
-        layout.addWidget(self.peers_input)
+        peers_row = QHBoxLayout()
+        peers_row.setSpacing(6)
+        self.peers_input = QLineEdit(initial_peers)
+        self.peers_input.setPlaceholderText("tcp://easytier.weiai.org.cn:11010, tcp://183.230.36.171:11010")
+        self.probe_btn = QPushButton("测速优选")
+        self.probe_btn.setToolTip("实时检测各节点连通性与延迟，并自动按最快节点排序")
+        self.probe_btn.clicked.connect(self._run_probe)
+        peers_row.addWidget(self.peers_input, 1)
+        peers_row.addWidget(self.probe_btn)
+        layout.addLayout(peers_row)
+
+        self.probe_label = QLabel("")
+        self.probe_label.setObjectName("muted")
+        self.probe_label.setWordWrap(True)
+        self.probe_label.setVisible(False)
+        layout.addWidget(self.probe_label)
 
         self.err_label = QLabel("")
         self.err_label.setObjectName("muted")
@@ -580,6 +597,49 @@ class EasyTierLoginDialog(QDialog):
         buttons.addWidget(cancel)
         buttons.addWidget(ok_btn)
         layout.addLayout(buttons)
+
+    def _run_probe(self):
+        if self._probing:
+            return
+        import threading
+        from .embedded_network import probe_peer_nodes
+
+        self._probing = True
+        self.probe_btn.setEnabled(False)
+        self.probe_btn.setText("测速中…")
+        self.probe_label.setText("正在并发测试节点延迟…")
+        self.probe_label.setVisible(True)
+        raw = self.peers_input.text().strip()
+
+        def worker():
+            try:
+                results = probe_peer_nodes(raw, timeout=2.0)
+            except Exception:
+                results = []
+            try:
+                self._probe_done.emit(results)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=worker, name="brioche-et-probe", daemon=True).start()
+
+    def _apply_probe_results(self, results):
+        self._probing = False
+        self.probe_btn.setEnabled(True)
+        self.probe_btn.setText("测速优选")
+        if not results:
+            self.probe_label.setText("未检测到有效节点地址。")
+            self.probe_label.setVisible(True)
+            return
+        reachable = [r["url"] for r in results if r["ok"]]
+        if reachable:
+            self.peers_input.setText(", ".join(reachable))
+        parts = [
+            f"✓ {r['host']} ({r['ms']:.0f}ms)" if r["ok"] else f"✗ {r['host'] or r['url']} (不可达)"
+            for r in results
+        ]
+        self.probe_label.setText("测速结果：" + " · ".join(parts))
+        self.probe_label.setVisible(True)
 
     def _submit(self):
         name = self.name_input.text().strip()

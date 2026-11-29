@@ -72,6 +72,30 @@ def parse_peer_urls(raw):
     return clean or list(DEFAULT_EASYTIER_PEERS)
 
 
+def probe_peer_nodes(raw_peers, timeout=2.0):
+    """Concurrently measure TCP reachability & RTT (ms) for EasyTier bootstrap/relay nodes."""
+    urls = parse_peer_urls(raw_peers)
+
+    def _one(url):
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        port = parsed.port or 11010
+        if not host:
+            return {"url": url, "host": host, "port": port, "ok": False, "ms": None}
+        started = time.perf_counter()
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                ms = round((time.perf_counter() - started) * 1000, 1)
+                return {"url": url, "host": host, "port": port, "ok": True, "ms": ms}
+        except OSError:
+            return {"url": url, "host": host, "port": port, "ok": False, "ms": None}
+
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(urls)))) as pool:
+        results = list(pool.map(_one, urls[:16]))
+    results.sort(key=lambda r: (not r["ok"], r["ms"] if r["ms"] is not None else 99999.0))
+    return results
+
+
 def derive_node_ips(machine_id):
     digest = hashlib.sha256(str(machine_id).encode("utf-8")).digest()
     a = (digest[0] % 250) + 1

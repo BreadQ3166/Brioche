@@ -1502,7 +1502,12 @@ class MainWindow(QMainWindow):
             return
         self._connecting = True
         self._pair_cancel.clear()
-        config = self.stream_config(profile)
+        from .abr import adapt_config_for_path
+        config = adapt_config_for_path(
+            self.stream_config(profile),
+            mode,
+            data.get("path", ""),
+        )
 
         def connect():
             if mode == "tailscale":

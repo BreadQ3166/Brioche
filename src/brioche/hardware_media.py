@@ -27,6 +27,19 @@ def executable():
     return str(bundled) if bundled.is_file() else shutil.which(name)
 
 
+_FAILED_HW_CACHE = {}
+_FAILED_HW_TTL = 120.0
+
+
+def _mark_hw_failed(hw_codec, monitor_index):
+    _FAILED_HW_CACHE[(str(hw_codec), int(monitor_index))] = time.monotonic()
+
+
+def _is_hw_recently_failed(hw_codec, monitor_index):
+    ts = _FAILED_HW_CACHE.get((str(hw_codec), int(monitor_index)))
+    return ts is not None and (time.monotonic() - ts) < _FAILED_HW_TTL
+
+
 @lru_cache(maxsize=4)
 def nvenc_available(path):
     if not path:
@@ -66,12 +79,105 @@ def nvenc_available(path):
         return False
 
 
+@lru_cache(maxsize=4)
+def mf_available(path):
+    """Probe Windows MediaFoundation H.264 hardware encoder (Intel QSV / AMD AMF / NVIDIA)."""
+    if not path or sys.platform != "win32":
+        return False
+    try:
+        result = subprocess.run(
+            [
+                path,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=320x240:rate=30:duration=0.1",
+                "-frames:v",
+                "1",
+                "-an",
+                "-vf",
+                "format=nv12",
+                "-c:v",
+                "h264_mf",
+                "-f",
+                "null",
+                "-",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+@lru_cache(maxsize=4)
+def vaapi_available(path):
+    """Probe Linux VAAPI H.264 hardware encoder (Intel / AMD GPUs)."""
+    if not path or not sys.platform.startswith("linux") or not Path("/dev/dri/renderD128").exists():
+        return False
+    try:
+        result = subprocess.run(
+            [
+                path,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-vaapi_device",
+                "/dev/dri/renderD128",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=320x240:rate=30:duration=0.1",
+                "-frames:v",
+                "1",
+                "-an",
+                "-vf",
+                "format=nv12,hwupload",
+                "-c:v",
+                "h264_vaapi",
+                "-f",
+                "null",
+                "-",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def select_hardware_encoder(path, monitor_index=1):
+    """Return best available hardware FFmpeg encoder name or None."""
+    if not path:
+        return None
+    if not _is_hw_recently_failed("h264_nvenc", monitor_index) and nvenc_available(path):
+        return "h264_nvenc"
+    if sys.platform == "win32":
+        if not _is_hw_recently_failed("h264_mf", monitor_index) and mf_available(path):
+            return "h264_mf"
+    elif sys.platform.startswith("linux"):
+        if not _is_hw_recently_failed("h264_vaapi", monitor_index) and vaapi_available(path):
+            return "h264_vaapi"
+    return None
+
+
 class HardwareEncoder:
     # FFmpeg's input owns the capture clock. A second sender sleep builds lag.
     paced = True
 
-    def __init__(self, config, monitor_index=1, path=None):
+    def __init__(self, config, monitor_index=1, path=None, hw_codec="h264_nvenc"):
         self.path = path or executable()
+        self.hw_codec = hw_codec if hw_codec in ("h264_nvenc", "h264_mf", "h264_vaapi") else "h264_nvenc"
         monitors = list_monitors()
         if not 1 <= monitor_index <= len(monitors):
             raise ValueError("显示器不存在")
@@ -86,7 +192,12 @@ class HardwareEncoder:
         scale = min(max_w / self.monitor["width"], max_h / self.monitor["height"], 1.0)
         self.width = max(2, int(self.monitor["width"] * scale) // 2 * 2)
         self.height = max(2, int(self.monitor["height"] * scale) // 2 * 2)
-        self.encoder_name = "NVENC · FFmpeg"
+        label_map = {
+            "h264_nvenc": "NVENC · FFmpeg",
+            "h264_mf": "MediaFoundation · FFmpeg",
+            "h264_vaapi": "VAAPI · FFmpeg",
+        }
+        self.encoder_name = label_map[self.hw_codec]
         self.codec_name = "h264"
         self.codec = SimpleNamespace(framerate=Fraction(config.fps, 1))
         self.capture = SimpleNamespace(
@@ -117,10 +228,12 @@ class HardwareEncoder:
             "-filter_threads",
             str(min(8, os.cpu_count() or 1)),
         ]
+        if self.hw_codec == "h264_vaapi":
+            command += ["-vaapi_device", "/dev/dri/renderD128"]
         m = self.monitor
         if sys.platform.startswith("linux"):
             if os.environ.get("XDG_SESSION_TYPE") == "wayland":
-                raise RuntimeError("NVENC 采集后端当前需要 Xorg")
+                raise RuntimeError("硬件采集编码后端当前需要 Xorg")
             command += [
                 "-f",
                 "x11grab",
@@ -151,50 +264,60 @@ class HardwareEncoder:
                 "desktop",
             ]
         else:
-            raise RuntimeError("此平台尚未实现 NVENC 采集后端")
-        vf = (
+            raise RuntimeError("此平台尚未实现硬件采集编码后端")
+        base_vf = (
             "format=nv12"
             if self.width == m["width"] and self.height == m["height"]
             else f"scale={self.width}:{self.height}:flags=lanczos+accurate_rnd,format=nv12"
         )
+        vf = f"{base_vf},hwupload" if self.hw_codec == "h264_vaapi" else base_vf
         maxrate_mbps = min(100, max(config.bitrate_mbps + 4, int(round(config.bitrate_mbps * 1.35))))
         bufsize_bits = max(2_000_000, config.bitrate_mbps * 1_000_000 // 2)
+        gop = str(max(30, config.fps * 2))
+        if self.hw_codec == "h264_nvenc":
+            enc_flags = [
+                "-c:v", "h264_nvenc",
+                "-preset", "p4",
+                "-tune", "ull",
+                "-zerolatency", "1",
+                "-delay", "0",
+                "-rc-lookahead", "0",
+                "-multipass", "qres",
+                "-spatial-aq", "1",
+                "-slices", "4",
+                "-rc", "vbr",
+                "-b:v", f"{config.bitrate_mbps}M",
+                "-maxrate", f"{maxrate_mbps}M",
+                "-bufsize", str(bufsize_bits),
+                "-bf", "0",
+                "-g", gop,
+                "-forced-idr", "1",
+            ]
+        elif self.hw_codec == "h264_mf":
+            enc_flags = [
+                "-c:v", "h264_mf",
+                "-rate_control", "cbr",
+                "-scenario", "display_remoting",
+                "-b:v", f"{config.bitrate_mbps}M",
+                "-maxrate", f"{maxrate_mbps}M",
+                "-bf", "0",
+                "-g", gop,
+            ]
+        else:
+            enc_flags = [
+                "-c:v", "h264_vaapi",
+                "-rc_mode", "VBR",
+                "-b:v", f"{config.bitrate_mbps}M",
+                "-maxrate", f"{maxrate_mbps}M",
+                "-bufsize", str(bufsize_bits),
+                "-bf", "0",
+                "-g", gop,
+            ]
         command += [
             "-an",
             "-vf",
             vf,
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p4",
-            "-tune",
-            "ull",
-            "-zerolatency",
-            "1",
-            "-delay",
-            "0",
-            "-rc-lookahead",
-            "0",
-            "-multipass",
-            "qres",
-            "-spatial-aq",
-            "1",
-            "-slices",
-            "4",
-            "-rc",
-            "vbr",
-            "-b:v",
-            f"{config.bitrate_mbps}M",
-            "-maxrate",
-            f"{maxrate_mbps}M",
-            "-bufsize",
-            str(bufsize_bits),
-            "-bf",
-            "0",
-            "-g",
-            str(max(30, config.fps * 2)),
-            "-forced-idr",
-            "1",
+            *enc_flags,
             "-fps_mode",
             "passthrough",
             "-enc_time_base",
@@ -223,9 +346,10 @@ class HardwareEncoder:
             target=self._read, name="brioche-nvenc-stream", daemon=True
         )
         self.reader.start()
-        if not self.ready.wait(5) or self.error:
+        if not self.ready.wait(3.5) or self.error:
+            _mark_hw_failed(self.hw_codec, monitor_index)
             self.close()
-            raise RuntimeError("NVENC 采集编码启动失败")
+            raise RuntimeError(f"{self.encoder_name} 采集编码启动失败")
 
     def _read(self):
         try:
